@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Retro FPS (no gore)</title>
+  <style>
+    html,body{margin:0;height:100%;background:#0b0e13;color:#ddd;font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,"Helvetica Neue",Arial}
+    #hud{position:fixed;inset:0;pointer-events:none;display:flex;align-items:center;justify-content:center}
+    #cross{width:24px;height:24px;position:relative;opacity:.8}
+    #cross::before,#cross::after{content:"";position:absolute;background:#fff;border-radius:1px}
+    #cross::before{left:50%;top:0;transform:translateX(-50%);width:2px;height:24px}
+    #cross::after{top:50%;left:0;transform:translateY(-50%);height:2px;width:24px}
+    #info{position:fixed;left:12px;top:12px;background:rgba(0,0,0,.35);padding:8px 10px;border-radius:8px;font-size:14px}
+    #info b{color:#fff}
+    #tip{position:fixed;bottom:12px;left:12px;font-size:12px;opacity:.75}
+    #overlay{position:fixed;inset:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center}
+    #overlay button{pointer-events:auto;font-size:16px;padding:10px 14px;border-radius:10px;border:none;background:#4b7bec;color:#fff;cursor:pointer}
+    a{color:#9ecbff}
+  </style>
+</head>
+<body>
+  <div id="info">
+    <div><b>Score:</b> <span id="score">0</span></div>
+    <div><b>Targets:</b> <span id="left">0</span></div>
+    <div><b>Ammo:</b> <span id="ammo">∞</span></div>
+  </div>
+  <div id="tip">WASD — движение, мышь — смотреть, клик — выстрел, Space — прыжок, Shift — ускорение</div>
+  <div id="hud"><div id="cross"></div></div>
+  <div id="overlay"><button id="startBtn">Нажми, чтобы начать</button></div>
+
+  <script src="https://unpkg.com/three@0.155.0/build/three.min.js"></script>
+  <script>
+  (() => {
+    const canvas = document.createElement('canvas');
+    document.body.appendChild(canvas);
+
+    // Renderer
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(innerWidth, innerHeight);
+
+    // Scene & Camera
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b0e13);
+    const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.1, 1000);
+    camera.position.set(0, 1.6, 5);
+
+    // Lighting
+    const hemi = new THREE.HemisphereLight(0xcad8ff, 0x222222, 0.8);
+    scene.add(hemi);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+    dir.position.set(5,10,2);
+    scene.add(dir);
+
+    // Floor
+    const floorGeo = new THREE.PlaneGeometry(200, 200);
+    const floorMat = new THREE.MeshStandardMaterial({ color: 0x1b2333, roughness: 1, metalness: 0 });
+    const floor = new THREE.Mesh(floorGeo, floorMat);
+    floor.rotation.x = -Math.PI/2;
+    floor.receiveShadow = true;
+    scene.add(floor);
+
+    // Simple walls/arena
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0x22314a });
+    const mkWall = (w,h,d,x,y,z) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), wallMat);
+      m.position.set(x,y,z); m.receiveShadow = m.castShadow = true; scene.add(m);
+    };
+    mkWall(200, 5, 1, 0, 2.5, -40);
+    mkWall(200, 5, 1, 0, 2.5, 40);
+    mkWall(1, 5, 200, -40, 2.5, 0);
+    mkWall(1, 5, 200, 40, 2.5, 0);
+
+    // Targets (enemies as cubes)
+    const targets = [];
+    const targetGeo = new THREE.BoxGeometry(1, 1.6, 1);
+    const colors = [0xff7b7b, 0x7bdcff, 0xffe083, 0x9bff8a, 0xd39bff];
+    for (let i=0;i<20;i++){
+      const mat = new THREE.MeshStandardMaterial({ color: colors[i%colors.length] });
+      const cube = new THREE.Mesh(targetGeo, mat);
+      const x = (Math.random()*60-30), z = (Math.random()*60-30);
+      cube.position.set(x, 0.8, z);
+      cube.userData.health = 1;
+      cube.castShadow = true;
+      scene.add(cube);
+      targets.push(cube);
+    }
+
+    // UI
+    const scoreEl = document.getElementById('score');
+    const leftEl = document.getElementById('left');
+    const ammoEl = document.getElementById('ammo');
+    leftEl.textContent = targets.length;
+
+    // Movement state
+    const keys = {};
+    let yaw = 0, pitch = 0;
+    let velY = 0;
+    let grounded = false;
+    const speed = 6;
+    const sprint = 1.6;
+    const gravity = 18;
+    const jumpV = 6;
+
+    // Pointer lock
+    const overlay = document.getElementById('overlay');
+    const startBtn = document.getElementById('startBtn');
+    startBtn.addEventListener('click', () => {
+      document.body.requestPointerLock = document.body.requestPointerLock || document.body.mozRequestPointerLock;
+      document.body.requestPointerLock?.();
+      overlay.style.display = 'none';
+    });
+    document.addEventListener('pointerlockchange', () => {
+      if (document.pointerLockElement !== document.body) {
+        overlay.style.display = 'flex';
+      }
+    });
+
+    // Mouse look
+    document.addEventListener('mousemove', (e) => {
+      if (document.pointerLockElement !== document.body) return;
+      const sensitivity = 0.0025;
+      yaw -= e.movementX * sensitivity;
+      pitch -= e.movementY * sensitivity;
+      pitch = Math.max(-Math.PI/2+0.01, Math.min(Math.PI/2-0.01, pitch));
+    });
+
+    // Keyboard
+    window.addEventListener('keydown', e => keys[e.code]=true);
+    window.addEventListener('keyup', e => keys[e.code]=false);
+
+    // Shooting
+    let score = 0;
+    const raycaster = new THREE.Raycaster();
+    const muzzleSound = new Audio();
+    // tiny click sound via data URI (no external files)
+    muzzleSound.src = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABYAZGF0YQAAAAAA";
+
+    window.addEventListener('mousedown', () => {
+      if (document.pointerLockElement !== document.body) return;
+      muzzleSound.currentTime = 0; muzzleSound.play().catch(()=>{});
+      // Simulate shotgun spread with multiple rays
+      const pellets = 6;
+      let hitSomething = false;
+      for (let i=0;i<pellets;i++){
+        const spread = 0.015;
+        const dir = new THREE.Vector3(0,0,-1);
+        const spreadX = (Math.random()-0.5)*spread;
+        const spreadY = (Math.random()-0.5)*spread;
+        // Create basis from yaw/pitch
+        const euler = new THREE.Euler(pitch+spreadY, yaw+spreadX, 0, 'YXZ');
+        dir.applyEuler(euler);
+        raycaster.set(camera.position.clone(), dir.normalize());
+        const intersects = raycaster.intersectObjects(targets, false);
+        if (intersects.length && intersects[0].distance < 30){
+          const t = intersects[0].object;
+          if (t.userData.health > 0){
+            t.userData.health = 0;
+            // simple "pop" and remove
+            t.material.emissive = new THREE.Color(0xffffff);
+            t.scale.setScalar(1.2);
+            setTimeout(()=>{
+              scene.remove(t);
+              const idx = targets.indexOf(t);
+              if (idx>-1) targets.splice(idx,1);
+              score++; scoreEl.textContent = score;
+              leftEl.textContent = targets.length;
+            }, 80);
+            hitSomething = true;
+          }
+        }
+      }
+      if (!targets.length){
+        document.getElementById('tip').innerHTML = 'Готово! Обнови страницу, чтобы сыграть снова.';
+      }
+    });
+
+    // Camera rig (separate object to handle yaw/pitch)
+    const rig = new THREE.Object3D();
+    scene.add(rig);
+    rig.add(camera);
+
+    function updateCamera(){
+      rig.rotation.y = yaw;
+      camera.rotation.x = pitch;
+      const forward = new THREE.Vector3(
+        -Math.sin(rig.rotation.y), 0, -Math.cos(rig.rotation.y)
+      ).normalize();
+      const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0,1,0)).multiplyScalar(-1);
+      let v = new THREE.Vector3();
+      if (keys['KeyW']) v.add(forward);
+      if (keys['KeyS']) v.add(forward.clone().multiplyScalar(-1));
+      if (keys['KeyA']) v.add(right.clone().multiplyScalar(-1));
+      if (keys['KeyD']) v.add(right);
+      const spd = (keys['ShiftLeft']||keys['ShiftRight']) ? speed*sprint : speed;
+      if (v.lengthSq()>0) v.normalize().multiplyScalar(spd*dt);
+      rig.position.add(v);
+
+      // Simple gravity / ground collision at y=1.6 camera height above y=0
+      const groundY = 1.6;
+      rig.position.y = (rig.position.y || groundY);
+      if (!grounded){
+        velY -= gravity * dt;
+        rig.position.y += velY * dt;
+        if (rig.position.y <= groundY){ rig.position.y = groundY; grounded = true; velY = 0; }
+      }
+      if ((keys['Space']||keys['Numpad0']) && grounded){
+        grounded = false; velY = jumpV;
+      }
+    }
+
+    // Animate targets (patrol)
+    const targetVel = targets.map(()=> (Math.random()<0.5?1:-1) * (0.5+Math.random()*0.5));
+    function updateTargets(){
+      for (let i=0;i<targets.length;i++){
+        const t = targets[i];
+        t.position.x += Math.sin(perf*0.5+i)*0.01*targetVel[i]*60*dt;
+        t.position.z += Math.cos(perf*0.6+i)*0.01*targetVel[i]*60*dt;
+      }
+    }
+
+    // Resize
+    window.addEventListener('resize', () => {
+      camera.aspect = innerWidth/innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    // Main loop
+    let last = performance.now()/1000;
+    let dt = 0, perf = 0;
+    function loop(){
+      const now = performance.now()/1000;
+      dt = Math.min(0.05, now - last);
+      last = now;
+      perf += dt;
+
+      updateCamera();
+      updateTargets();
+
+      // Position camera relative to rig
+      camera.position.set(rig.position.x, rig.position.y, rig.position.z);
+
+      renderer.render(scene, camera);
+      requestAnimationFrame(loop);
+    }
+    loop();
+  })();
+  </script>
+</body>
+</html>
